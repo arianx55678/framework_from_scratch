@@ -147,7 +147,7 @@ def attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
     d = q.shape[1]  # hidden size
 
     f = lambda n: n / math.sqrt(d)
-    QKT = q.matmul(k.transpose(0, 1)) # Q dot K
+    QKT = q.matmul(k.transpose(0, 1))  # Q dot K
     M = causal_mask(QKT)
     attention_matrix = softmax(
         apply(QKT, f) + M
@@ -164,8 +164,8 @@ def get_head(t: Tensor, h: int, head_dim: int):
     new_shape = (t.shape[0], head_dim)  # shape = (token數, head_dim)
     offset = head_dim * h * t.stride[1] + t.offset
 
-    out = Tensor(t.data, t.shape)
-    out.shape = new_shape  # 此時out.data 數目和 out.shape對應不上
+    out = Tensor([0] * numel(new_shape), new_shape)
+    out.data = t.data
     out.offset = offset
     out.stride = t.stride  # out Tensor 資料排放順序必須和原本的t一樣
 
@@ -194,21 +194,59 @@ def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int) -> Tensor
         head_out = attention(head_q, head_k, head_v)
         list_head_out.append(head_out)
 
-    for i in range(q.shape[0]): # 第幾個 token
-        for j in range(n_head): # 第幾個 head
-            head_tensor = list_head_out[j] # shape = (token, element)
-            for k in range(head_dim): # 在head中第幾個元素
+    for i in range(q.shape[0]):  # 第幾個 token
+        for j in range(n_head):  # 第幾個 head
+            head_tensor = list_head_out[j]  # shape = (token, element)
+            for k in range(head_dim):  # 在head中第幾個元素
                 idx = j * head_dim + k
                 out[i, idx] = head_tensor[i, k]
 
     return out
 
 
-# def split_qkv(qkv: Tensor, hidden_size: int) -> tuple[Tensor, Tensor, Tensor]:
+def split_qkv(qkv: Tensor, hidden_size: int) -> tuple[Tensor, Tensor, Tensor]:
+    """
+    輸入shape = (token數, hidden_size * 3)
+    """
+    assert qkv.shape[1] / 3 == hidden_size
+
+    # out_shape: tuple = (qkv.shape[0], hidden_size)
+    #
+    #
+    # # q = Tensor([0] * numel(out_shape), out_shape)
+    # # q.stride = qkv.stride
+    # # q.data = qkv.data
+    # # q.offset = 0
+    # #
+    # # k = Tensor([0] * numel(out_shape), out_shape)
+    # # k.stride = qkv.stride
+    # # k.data = qkv.data
+    # # k.offset = qkv.shape[1] // 3
+    # #
+    # # v = Tensor([0] * numel(out_shape), out_shape)
+    # # v.stride = qkv.stride
+    # # v.data = qkv.data
+    # # v.offset =  qkv.shape[1] // 3 * 2
+
+    return get_head(qkv, 0, hidden_size), get_head(qkv, 1, hidden_size), get_head(qkv, 2, hidden_size)
+
+def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int) -> Tensor:
+    QKV: Tensor = linear(x, weights, f"{prefix}.c_attn") #qkv在同一包裡面
+    Q, K, V = split_qkv(QKV, x.shape[1])
+    attn = multi_head_attention(Q, K, V, n_head)
+    return linear(attn, weights, f"{prefix}.c_proj")
+
+
 
 
 
 if __name__ == "__main__":
-    x = Tensor([1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0], (3, 4))
-    v = Tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], (3, 4))
-    print([round(a, 4) for a in multi_head_attention(x, x, v, n_head=2).data])
+    qkv = Tensor(
+        [1, 2, 3, 4, 5, 6,
+         7, 8, 9, 10, 11, 12], (2, 6)
+    )
+    q, k, v = split_qkv(qkv, 2)
+    print([q[i, j] for i in range(2) for j in range(2)])  # [1, 2, 7, 8]
+    print([k[i, j] for i in range(2) for j in range(2)])  # [3, 4, 9, 10]
+    print([v[i, j] for i in range(2) for j in range(2)])  # [5, 6, 11, 12]
+    print(q.data is qkv.data)  # True
