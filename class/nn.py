@@ -1,0 +1,214 @@
+import math
+from typing import Callable
+
+from Tensor import Tensor, numel
+
+
+def linear(x: Tensor, weights: dict[str, Tensor], prefix) -> Tensor:
+    W = weights[f"{prefix}.weight"]
+    b = weights[f"{prefix}.bias"]
+
+    return x.matmul(W) + b
+
+
+def apply(t: Tensor, f: Callable) -> Tensor:
+    """ 把tensor每筆資料根據f做運算"""
+
+    """ deepcopy太慢 """
+    # out: Tensor = deepcopy(t)
+    # for idx, n in enumerate(t.data):
+    #     out.data[idx] = f(n)
+    # return out
+
+    out: Tensor = Tensor([0] * numel(t.shape), t.shape)
+    out.stride = t.stride
+    for idx, n in enumerate(t.data):
+        out.data[idx] = f(n)
+    return out
+
+
+def gelu(t: Tensor):
+    """
+    激勵函數。
+    權重和輸入算完之後，要做彎折。
+    不彎折的話，所有輸出層疊加的結果依然是線性的，但我不希望進來參與的函數都有封閉性，這樣複雜度不會變高，越難解釋各種資料
+    對每層結果做彎折可幫助後續變複雜，可解釋更多東西
+    """
+    f = lambda n: n * 0.5 * (1 + math.tanh(math.sqrt(2 / math.pi) * (n + 0.044715 * n ** 3)))
+    return apply(t, f)
+
+
+def layernorm(x: Tensor, weights: dict[str, Tensor], prefix: str):
+    means: list[float] = []
+    vars: list[float] = []
+    # shape: (token, hidden size)
+    for i in range(x.shape[0]):
+        local_x_square = 0  # 用來算var
+        local_sum = 0
+        for j in range(x.shape[1]):
+            local_sum += x[i, j]
+            local_x_square += math.pow(x[i, j], 2)
+
+        means.append(local_sum / x.shape[1])
+
+        # var = (x² 的平均) - (x 的平均)²
+        vars.append(
+            local_x_square / x.shape[1] - math.pow(local_sum / x.shape[1], 2)
+        )
+
+    eps = 1e-5
+    out = Tensor([0] * numel(x.shape), x.shape)
+    out.stride = x.stride
+    for i in range(x.shape[0]):
+        # i = index of token
+        # j = index of hidden dim
+        for j in range(x.shape[1]):
+            out[i, j] = (x[i, j] - means[i]) / math.sqrt(vars[i] + eps)
+
+    w: Tensor = weights[f"{prefix}.weight"]
+    b: Tensor = weights[f"{prefix}.bias"]
+    return out * w + b
+
+
+def row_sum(t: Tensor) -> list[float]:
+    result: list[float] = []
+    # shape(token 數, hidden size)
+    for i in range(t.shape[0]):
+        local_sum = 0
+        for j in range(t.shape[1]):
+            local_sum += t[i, j]
+        result.append(local_sum)
+
+    return result
+
+
+def row_max(t: Tensor) -> list[float]:
+    result: list[float] = []
+    # shape(token數量, hidden size)
+    for i in range(t.shape[0]):
+        local_max = t[i, 0]  # 隨便一個數
+        for j in range(1, t.shape[1]):
+            if t[i, j] > local_max:
+                local_max = t[i, j]
+
+        result.append(local_max)
+
+    return result
+
+
+def softmax(x: Tensor) -> Tensor:
+    out = Tensor([0] * numel(x.shape), x.shape)
+    out.stride = x.stride
+
+    r_max = row_max(x)
+
+    # shape(token數, hidden size)
+    for i in range(x.shape[0]):
+        bottom_number = 0
+        for j in range(x.shape[1]):
+            bottom_number += math.exp(x[i, j] - r_max[i])
+        for j in range(x.shape[1]):
+            out[i, j] = math.exp(x[i, j] - r_max[i]) / bottom_number
+
+    return out
+
+
+def causal_mask(T: Tensor) -> Tensor:
+    """
+    讓模型看不到未來的Token
+
+    回傳 shape (T, T) 的遮罩：
+    j <= i 的位置是 0，j > i 的位置是 -inf
+
+    i == 列
+    j == 欄位
+    """
+    out = Tensor([0] * numel(T.shape), T.shape)
+    out.stride = T.stride
+
+    for i in range(T.shape[0]):
+        for j in range(T.shape[1]):
+            if j <= i:
+                out[i, j] = 0
+            else:
+                out[i, j] = -math.inf
+
+    return out
+
+
+def attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    """
+    self-attention
+    shape = (Token 數, hidden size)
+
+    Q dot K 給出一張table，表示出token 跟 token 之間，相關的程度。（例如「毛絨的」 「動物」）
+    """
+    T = q.shape[0]  # 有幾個token
+    d = q.shape[1]  # hidden size
+
+    f = lambda n: n / math.sqrt(d)
+    QKT = q.matmul(k.transpose(0, 1)) # Q dot K
+    M = causal_mask(QKT)
+    attention_matrix = softmax(
+        apply(QKT, f) + M
+    )
+    return attention_matrix.matmul(v)
+
+
+def get_head(t: Tensor, h: int, head_dim: int):
+    """
+    t -> 原本的大Tensor，shape = (token數, hidden_size)
+    h -> 要拿第幾個head
+    head_dim -> head裡面幾個元素
+    """
+    new_shape = (t.shape[0], head_dim)  # shape = (token數, head_dim)
+    offset = head_dim * h * t.stride[1] + t.offset
+
+    out = Tensor(t.data, t.shape)
+    out.shape = new_shape  # 此時out.data 數目和 out.shape對應不上
+    out.offset = offset
+    out.stride = t.stride  # out Tensor 資料排放順序必須和原本的t一樣
+
+    return out
+
+
+def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int) -> Tensor:
+    """
+    q, k, v: shape (seq_len, hidden_size)
+    回傳:    shape (seq_len, hidden_size)
+    每個頭的 head_dim = hidden_size / n_head
+
+    attention table 可以看出各個token之間的關係度
+    但最初「毛絨的」和「動物」之間的強關係，可能在文本中其他地方不強，例如「動物」之後和「睡覺」有關，毛絨可能關係就不大
+    general 的說法是，不同的head，在乎的東西不同，單個head只能做很淺的關係分配，outcome一定不好
+    """
+
+    out = Tensor([0] * numel(q.shape), q.shape)
+
+    list_head_out: list[Tensor] = []
+    head_dim: int = q.shape[1] // n_head
+    for i in range(n_head):
+        head_q = get_head(q, i, head_dim)
+        head_k = get_head(k, i, head_dim)
+        head_v = get_head(v, i, head_dim)
+        head_out = attention(head_q, head_k, head_v)
+        list_head_out.append(head_out)
+
+    for i in range(q.shape[0]): # 第幾個 token
+        for j in range(n_head): # 第幾個 head
+            head_tensor = list_head_out[j] # shape = (token, element)
+            for k in range(head_dim): # 在head中第幾個元素
+                idx = j * head_dim + k
+                out[i, idx] = head_tensor[i, k]
+
+    return out
+
+
+# def split_qkv(qkv: Tensor, hidden_size: int) -> tuple[Tensor, Tensor, Tensor]:
+
+
+
+if __name__ == "__main__":
+    x = Tensor([1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0], (3, 4))
+    v = Tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], (3, 4))
+    print([round(a, 4) for a in multi_head_attention(x, x, v, n_head=2).data])

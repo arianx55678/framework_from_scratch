@@ -31,35 +31,35 @@ def all_indices(shape: tuple):
     return result
 
 
-
 class Tensor:
     def __init__(self, data: list, shape: tuple):
         if numel(shape) != len(data):
-            raise ValueError()
+            raise ValueError(f"shape: {numel(shape)} 和 資料總數: {len(data)}對應不上")
 
         # data 是攤平後的一維 list
         self.data: list = data
         self.shape: tuple = shape
         self.stride: tuple = compute_stride(shape)
+        self.offset = 0
 
     def __getitem__(self, idx: tuple):
         # idx 例如 (1, 2)，回傳對應的那個數字
         flat_idx = 0
         for i in range(len(idx)):
             flat_idx += idx[i] * self.stride[i]
-        return self.data[flat_idx]
+        return self.data[flat_idx + self.offset]
 
     def __setitem__(self, idx: tuple, value):
         # idx 例如 (1, 2)，將該座標的data轉成某個數值
         flat_idx = 0
         for i in range(len(idx)):
             flat_idx += idx[i] * self.stride[i]
-        self.data[flat_idx] = value
+        self.data[flat_idx + self.offset] = value
 
     def __add__(self, other):
         for i in range(min(len(self.shape), len(other.shape))):
 
-            if self.shape[-1 -i] != other.shape[-1 -i]:
+            if self.shape[-1 - i] != other.shape[-1 - i]:
                 raise ValueError()
 
         # [ [a,b,c], [a,b,c] ] 加上 [d, e, f]， 兩個shape 不一樣，但我可以透過把 [d, e, f] 乘以 2，以滿足兩邊的shape相同
@@ -72,11 +72,36 @@ class Tensor:
         assert len(virtual_stride) == len(self.shape)
 
         out = Tensor([0] * numel(self.shape), self.shape)
-        tmp = Tensor(other.data, self.shape)
+        tmp = Tensor(self.data, self.shape)
+        tmp.data = other.data
         tmp.stride = virtual_stride
 
         for coord in all_indices(self.shape):
             out[coord] = self[coord] + tmp[coord]
+        return out
+
+    def __mul__(self, other):
+        for i in range(min(len(self.shape), len(other.shape))):
+
+            if self.shape[-1 - i] != other.shape[-1 - i]:
+                raise ValueError()
+
+        # [ [a,b,c], [a,b,c] ] 加上 [d, e, f]， 兩個shape 不一樣，但我可以透過把 [d, e, f] 乘以 2，以滿足兩邊的shape相同
+        # 但我不想真的複製資料，太貴。所以我原本預計新增的[d, e, f]列，可以透過特殊的stride，讓程式讀原本有的[d, e, f]，達到不用在複製一次的效果
+        # 建立特殊的stride: virtual_stride
+        virtual_stride: tuple = other.stride
+        for i in range(len(self.shape) - len(other.shape)):
+            virtual_stride = (0,) + virtual_stride
+
+        assert len(virtual_stride) == len(self.shape)
+
+        out = Tensor([0] * numel(self.shape), self.shape)
+        tmp = Tensor(self.data, self.shape)
+        tmp.data = other.data
+        tmp.stride = virtual_stride
+
+        for coord in all_indices(self.shape):
+            out[coord] = self[coord] * tmp[coord]
         return out
 
     def build(self, data: list, shape: tuple):
@@ -98,13 +123,19 @@ class Tensor:
         tmp = new_shape[dim0]
         new_shape[dim0] = new_shape[dim1]
         new_shape[dim1] = tmp
-        out = Tensor(self.data, tuple(new_shape))
+
+
+        # 不要直接assign data，因為self.data數目可能和 new_shape不一樣
+        out = Tensor([0] * numel(tuple(new_shape)), tuple(new_shape))
+        out.data = self.data
+
+
         out.stride = self.stride
         new_stride = list(self.stride)
         new_stride[dim1], new_stride[dim0] = self.stride[dim0], new_stride[dim1]
         out.stride = tuple(new_stride)
+        out.offset = self.offset
         return out
-
 
     def reshape(self, new_shape):
         """
@@ -130,6 +161,8 @@ class Tensor:
         return self.stride == compute_stride(self.shape)
 
     def matmul(self, other):
+        """ 做矩陣乘法 """
+
         # self: shape (m, k)，other: shape (k, n)
         # 回傳新的 Tensor，shape (m, n)
         # k 對不上要 raise ValueError
@@ -150,10 +183,3 @@ class Tensor:
                     out[i, j] = tmp
 
         return out
-
-
-b = Tensor([0.1, 0.2, 0.3], (3,))
-y = Tensor([9, 12, 15, 1, 2, 3], (2, 3))
-y + b
-print(b.shape, b.stride)              # (3,) (0, 1)  ← stride 被改掉了
-print(b[(0,)], b[(1,)], b[(2,)])      # 0.1 0.1 0.1  ← 應該是 0.1 0.2 0.3
