@@ -253,22 +253,45 @@ def mlp_block(x: Tensor, weights: dict[str, Tensor], prefix: str) -> Tensor:
     return linear(a, weights, f"{prefix}.c_proj")
 
 
+def transformer_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int) -> Tensor:
+    ln1_layernorm = layernorm(x, weights, f"{prefix}.ln_1")
+    ln1_attn = attn_block(ln1_layernorm, weights, f"{prefix}.attn", n_head)
+
+    ln2_layernorm = layernorm(x + ln1_attn, weights, f"{prefix}.ln_2")
+    ln2_mlp = mlp_block(ln2_layernorm, weights, f"{prefix}.mlp")
+
+    return x + ln1_attn + ln2_mlp
+
+
 if __name__ == "__main__":
     x = Tensor(
-        [1, -1,
-         0.5, 2], (2, 2)
+        [1, 0,
+         0, 1,
+         1, 1], (3, 2)
     )
     weights = {
-        "mlp.c_fc.weight": Tensor(
+        "h.0.ln_1.weight": Tensor([1, 1], (2,)),
+        "h.0.ln_1.bias": Tensor([0, 0], (2,)),
+        "h.0.attn.c_attn.weight": Tensor(
+            [1, 0, 1, 0, 1, 2,
+             0, 1, 0, 1, 3, 4], (2, 6)
+        ),
+        "h.0.attn.c_attn.bias": Tensor([0] * 6, (6,)),
+        "h.0.attn.c_proj.weight": Tensor([1, 0, 0, 1], (2, 2)),
+        "h.0.attn.c_proj.bias": Tensor([0.5, -0.5], (2,)),
+        "h.0.ln_2.weight": Tensor([2, 0.5], (2,)),
+        "h.0.ln_2.bias": Tensor([0, 1], (2,)),
+        "h.0.mlp.c_fc.weight": Tensor(
             [1, 0, 1, -1, 0.5, 0, 2, 1,
              0, 1, 1, 1, 0, -1, 0, 1], (2, 8)
         ),
-        "mlp.c_fc.bias": Tensor([0] * 8, (8,)),
-        "mlp.c_proj.weight": Tensor(
+        "h.0.mlp.c_fc.bias": Tensor([0] * 8, (8,)),
+        "h.0.mlp.c_proj.weight": Tensor(
             [1, 0, 0, 1, 1, 0, 0, 1,
              1, 0, 0, 1, 1, 0, 0, 1], (8, 2)
         ),
-        "mlp.c_proj.bias": Tensor([0.1, -0.1], (2,)),
+        "h.0.mlp.c_proj.bias": Tensor([0.1, -0.1], (2,)),
     }
-    print([round(a, 4) for a in mlp_block(x, weights, "mlp").data])
-    # 預期 [3.2415, 0.537, 3.9215, 5.6937]
+    out = transformer_block(x, weights, "h.0", n_head=2)
+    print([round(a, 4) for a in out.data])
+    # 預期 [8.8806, -0.0241, 2.9643, 4.2879, 10.8805, 2.9759]
