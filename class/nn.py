@@ -230,23 +230,45 @@ def split_qkv(qkv: Tensor, hidden_size: int) -> tuple[Tensor, Tensor, Tensor]:
 
     return get_head(qkv, 0, hidden_size), get_head(qkv, 1, hidden_size), get_head(qkv, 2, hidden_size)
 
+
 def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int) -> Tensor:
-    QKV: Tensor = linear(x, weights, f"{prefix}.c_attn") #qkv在同一包裡面
+    """
+        attn shape = (Token數, hidden_size)
+        c_proj shape = (hidden_size, hidden_size)
+
+        attn @ c_proj 用意是，為了得出每個head對 token 的影響
+        因為multi_head_attention得出來的delta x = [token* head0, t * h1, t * h2 ....]
+        但我需要知道每個head 對 token 影響有多少，所以 attn @ c_proj 得出 [a*t0h0 + b*t0h1 + c*t0h2 + d*t0h3,
+                                                                    e*t0h0 + f*t0h1 + g*t0h2 + h*t0h3....]
+    """
+    QKV: Tensor = linear(x, weights, f"{prefix}.c_attn")  # qkv在同一包裡面
     Q, K, V = split_qkv(QKV, x.shape[1])
     attn = multi_head_attention(Q, K, V, n_head)
+
     return linear(attn, weights, f"{prefix}.c_proj")
 
 
-
+def mlp_block(x: Tensor, weights: dict[str, Tensor], prefix: str) -> Tensor:
+    a = gelu(linear(x, weights, f"{prefix}.c_fc"))
+    return linear(a, weights, f"{prefix}.c_proj")
 
 
 if __name__ == "__main__":
-    qkv = Tensor(
-        [1, 2, 3, 4, 5, 6,
-         7, 8, 9, 10, 11, 12], (2, 6)
+    x = Tensor(
+        [1, -1,
+         0.5, 2], (2, 2)
     )
-    q, k, v = split_qkv(qkv, 2)
-    print([q[i, j] for i in range(2) for j in range(2)])  # [1, 2, 7, 8]
-    print([k[i, j] for i in range(2) for j in range(2)])  # [3, 4, 9, 10]
-    print([v[i, j] for i in range(2) for j in range(2)])  # [5, 6, 11, 12]
-    print(q.data is qkv.data)  # True
+    weights = {
+        "mlp.c_fc.weight": Tensor(
+            [1, 0, 1, -1, 0.5, 0, 2, 1,
+             0, 1, 1, 1, 0, -1, 0, 1], (2, 8)
+        ),
+        "mlp.c_fc.bias": Tensor([0] * 8, (8,)),
+        "mlp.c_proj.weight": Tensor(
+            [1, 0, 0, 1, 1, 0, 0, 1,
+             1, 0, 0, 1, 1, 0, 0, 1], (8, 2)
+        ),
+        "mlp.c_proj.bias": Tensor([0.1, -0.1], (2,)),
+    }
+    print([round(a, 4) for a in mlp_block(x, weights, "mlp").data])
+    # 預期 [3.2415, 0.537, 3.9215, 5.6937]
