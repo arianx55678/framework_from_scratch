@@ -263,35 +263,50 @@ def transformer_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head
     return x + ln1_attn + ln2_mlp
 
 
+def embedding(tokens: list[int], weights: dict[str, Tensor]) -> Tensor:
+    """
+    tokens = list of token
+    weights["wte.weight"]：shape (token 數, hidden_size)，第 i 列 = token i 的向量。token_id -> token
+    weights["wpe.weight"]：shape (模型token最大數量, hidden_size)
+
+    為了讓模型分辨token的順序(例如Dog eat cat和cat eat dog)，所以加入wpe(word position embedding)。
+    假如token of dog在句子中的第0位，那token of dog 就要加上wpe[0]，這樣模型才知道他位置在哪
+
+    輸出 shape = (token數, hidden_size)
+    """
+    hidden_len: int = weights["wte.weight"].shape[1]
+
+    out_shape: tuple = (len(tokens), hidden_len)
+    out: Tensor = Tensor([0] * numel(out_shape), out_shape)
+
+    raw_tensor: Tensor = weights["wte.weight"]
+    wpe_tensor: Tensor = weights["wpe.weight"]
+    for tok_idx, token_id in enumerate(tokens):
+        # 找第 tok_idx 行 的raw_token
+        for i in range(hidden_len):
+            out[tok_idx, i] = raw_tensor[token_id, i] + wpe_tensor[tok_idx, i]
+
+    return out
+
+
 if __name__ == "__main__":
-    x = Tensor(
-        [1, 0,
-         0, 1,
-         1, 1], (3, 2)
-    )
     weights = {
-        "h.0.ln_1.weight": Tensor([1, 1], (2,)),
-        "h.0.ln_1.bias": Tensor([0, 0], (2,)),
-        "h.0.attn.c_attn.weight": Tensor(
-            [1, 0, 1, 0, 1, 2,
-             0, 1, 0, 1, 3, 4], (2, 6)
+        "wte.weight": Tensor(
+            [0.1, 0.2,
+             1, 0,
+             0, 1,
+             2, -1,
+             -1, 3], (5, 2)
         ),
-        "h.0.attn.c_attn.bias": Tensor([0] * 6, (6,)),
-        "h.0.attn.c_proj.weight": Tensor([1, 0, 0, 1], (2, 2)),
-        "h.0.attn.c_proj.bias": Tensor([0.5, -0.5], (2,)),
-        "h.0.ln_2.weight": Tensor([2, 0.5], (2,)),
-        "h.0.ln_2.bias": Tensor([0, 1], (2,)),
-        "h.0.mlp.c_fc.weight": Tensor(
-            [1, 0, 1, -1, 0.5, 0, 2, 1,
-             0, 1, 1, 1, 0, -1, 0, 1], (2, 8)
+        "wpe.weight": Tensor(
+            [0, 0,
+             10, 0,
+             0, 10,
+             5, 5], (4, 2)
         ),
-        "h.0.mlp.c_fc.bias": Tensor([0] * 8, (8,)),
-        "h.0.mlp.c_proj.weight": Tensor(
-            [1, 0, 0, 1, 1, 0, 0, 1,
-             1, 0, 0, 1, 1, 0, 0, 1], (8, 2)
-        ),
-        "h.0.mlp.c_proj.bias": Tensor([0.1, -0.1], (2,)),
     }
-    out = transformer_block(x, weights, "h.0", n_head=2)
+    out = embedding([3, 0, 3], weights)
+    print(out.shape)
     print([round(a, 4) for a in out.data])
-    # 預期 [8.8806, -0.0241, 2.9643, 4.2879, 10.8805, 2.9759]
+    # (3, 2)
+    # [2, -1, 10.1, 0.2, 2, 9]
