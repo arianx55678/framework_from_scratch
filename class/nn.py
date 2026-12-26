@@ -324,6 +324,26 @@ def gpt2_forward(tokens: list[int], weights: dict[str, Tensor], n_layer: int, n_
     #
     # return out
 
+def load_gpt2_weights() -> dict[str, Tensor]:
+    """
+    從 Hugging Face 載入 GPT-2 small 的權重，轉成自己的 Tensor
+    """
+    from transformers import GPT2LMHeadModel
+
+    sd = GPT2LMHeadModel.from_pretrained("gpt2").state_dict()
+
+    weights: dict[str, Tensor] = {}
+    for name, t in sd.items():
+        if name == "lm_head.weight":
+            continue
+        if name.endswith(".attn.bias") or name.endswith(".attn.masked_bias"):
+            continue
+
+        key = name.removeprefix("transformer.") # 因為我codebase裡的weight沒有transformer開頭
+        weights[key] = Tensor(t.detach().flatten().tolist(), tuple(t.shape))
+
+    return weights
+
 
 if __name__ == "__main__":
     weights = {
