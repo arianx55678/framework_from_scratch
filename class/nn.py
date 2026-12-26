@@ -1,5 +1,5 @@
 import math
-from operator import matmul
+from copy import deepcopy
 from typing import Callable
 
 from Tensor import Tensor, numel
@@ -324,6 +324,7 @@ def gpt2_forward(tokens: list[int], weights: dict[str, Tensor], n_layer: int, n_
     #
     # return out
 
+
 def load_gpt2_weights() -> dict[str, Tensor]:
     """
     從 Hugging Face 載入 GPT-2 small 的權重，轉成自己的 Tensor
@@ -339,42 +340,37 @@ def load_gpt2_weights() -> dict[str, Tensor]:
         if name.endswith(".attn.bias") or name.endswith(".attn.masked_bias"):
             continue
 
-        key = name.removeprefix("transformer.") # 因為我codebase裡的weight沒有transformer開頭
+        key = name.removeprefix("transformer.")  # 因為我codebase裡的weight沒有transformer開頭
         weights[key] = Tensor(t.detach().flatten().tolist(), tuple(t.shape))
 
     return weights
 
 
+def generate(
+        tokens: list[int], weights: dict[str, Tensor],
+        n_layer: int, n_head: int, max_new_tokens: int
+) -> list[int]:
+    new_tokens: list[int] = deepcopy(tokens)
+    for i in range(max_new_tokens):
+        last_token_index = len(new_tokens) - 1
+        dot_table: Tensor = gpt2_forward(new_tokens, weights, n_layer, n_head) # shape = (seq_len, vocab_size)
+        max_dot_point = -math.inf
+        max_dot_point_index = None
+        for j in range(dot_table.shape[1]):
+            if dot_table[last_token_index, j] > max_dot_point:
+                max_dot_point = dot_table[last_token_index, j]
+                max_dot_point_index = j
+
+        new_tokens.append(max_dot_point_index)
+
+    return new_tokens
+
+
+
 if __name__ == "__main__":
-    weights = {
-        "wte.weight": Tensor([0.1, 0.2, 1, 0, 0, 1, 2, -1, -1, 3], (5, 2)),
-        "wpe.weight": Tensor([0, 0, 1, 0, 0, 1, 0.5, 0.5], (4, 2)),
-        "h.0.ln_1.weight": Tensor([1, 1], (2,)),
-        "h.0.ln_1.bias": Tensor([0, 0], (2,)),
-        "h.0.attn.c_attn.weight": Tensor(
-            [1, 0, 1, 0, 1, 2,
-             0, 1, 0, 1, 3, 4], (2, 6)
-            ),
-        "h.0.attn.c_attn.bias": Tensor([0] * 6, (6,)),
-        "h.0.attn.c_proj.weight": Tensor([1, 0, 0, 1], (2, 2)),
-        "h.0.attn.c_proj.bias": Tensor([0.5, -0.5], (2,)),
-        "h.0.ln_2.weight": Tensor([2, 0.5], (2,)),
-        "h.0.ln_2.bias": Tensor([0, 1], (2,)),
-        "h.0.mlp.c_fc.weight": Tensor(
-            [1, 0, 1, -1, 0.5, 0, 2, 1,
-             0, 1, 1, 1, 0, -1, 0, 1], (2, 8)
-            ),
-        "h.0.mlp.c_fc.bias": Tensor([0] * 8, (8,)),
-        "h.0.mlp.c_proj.weight": Tensor(
-            [1, 0, 0, 1, 1, 0, 0, 1,
-             1, 0, 0, 1, 1, 0, 0, 1], (8, 2)
-            ),
-        "h.0.mlp.c_proj.bias": Tensor([0.1, -0.1], (2,)),
-        "ln_f.weight": Tensor([1, 2], (2,)),
-        "ln_f.bias": Tensor([0, 0.5], (2,)),
-    }
-    logits = gpt2_forward([1, 4, 2], weights, n_layer=1, n_head=2)
-    print(logits.shape)
-    print([round(a, 4) for a in logits.data])
-    # (3, 5)
-    # [-0.2, 1.0, -1.5, 3.5, -5.5, 0.4, -1.0, 2.5, -4.5, 8.5, 0.4, -1.0, 2.5, -4.5, 8.5]
+    from toy_weights import make_toy_weights
+
+    w = make_toy_weights()
+    out = generate([1, 3], w, n_layer=2, n_head=2, max_new_tokens=5)
+    print(out)
+    # [1, 3, 5, 1, 4, 1, 1]
