@@ -266,7 +266,7 @@ def transformer_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head
 def embedding(tokens: list[int], weights: dict[str, Tensor]) -> Tensor:
     """
     tokens = list of token
-    weights["wte.weight"]：shape (token 數, hidden_size)，第 i 列 = token i 的向量。token_id -> token
+    weights["wte.weight"]：shape (vocab_size(字典裡共有幾個vocab), hidden_size)，第 i 列 = token i 的向量。token_id -> token
     weights["wpe.weight"]：shape (模型token最大數量, hidden_size)
 
     為了讓模型分辨token的順序(例如Dog eat cat和cat eat dog)，所以加入wpe(word position embedding)。
