@@ -1,4 +1,5 @@
 import math
+from operator import matmul
 from typing import Callable
 
 from Tensor import Tensor, numel
@@ -289,24 +290,71 @@ def embedding(tokens: list[int], weights: dict[str, Tensor]) -> Tensor:
     return out
 
 
+def gpt2_forward(tokens: list[int], weights: dict[str, Tensor], n_layer: int, n_head: int) -> Tensor:
+    """
+    給一串token，給出一個table，表示下一個token最高機率是哪一個
+    透過內積weights，分數高的代表下一個字是這個字的機會更高
+    """
+    wte: Tensor = weights["wte.weight"]  # shape = (vocab_size, hidden_size)
+    embedding_tensor: Tensor = embedding(tokens, weights)
+
+    for layer in range(n_layer):
+        embedding_tensor = transformer_block(embedding_tensor, weights, f"h.{layer}", n_head)
+
+    embedding_tensor = layernorm(embedding_tensor, weights, "ln_f")
+
+    dot_table: Tensor = embedding_tensor.matmul(wte.transpose(0, 1))  # shape(seq_len(共輸入幾個token), vocab_size)
+
+    return dot_table
+
+    # out_shape: tuple = (len(tokens), weights["wte.weight"].shape[1])
+    # out: Tensor = Tensor([0] * numel(out_shape), out_shape)
+    #
+    # # for i in range(dot_table.shape[0]):
+    # #     max_point = -math.inf  # 內機分數
+    # #     wte_row = None
+    # #     for j in range(dot_table.shape[1]):
+    # #         if dot_table[i, j] > max_point:
+    # #             max_point = dot_table[i, j]
+    # #             wte_row = j
+    # #
+    # #     # 把 wte 第j列寫入out Tensor
+    # #     for h in range(weights["wte.weight"].shape[1]):
+    # #         out[i, h] = wte[wte_row, h]
+    #
+    # return out
+
+
 if __name__ == "__main__":
     weights = {
-        "wte.weight": Tensor(
-            [0.1, 0.2,
-             1, 0,
-             0, 1,
-             2, -1,
-             -1, 3], (5, 2)
-        ),
-        "wpe.weight": Tensor(
-            [0, 0,
-             10, 0,
-             0, 10,
-             5, 5], (4, 2)
-        ),
+        "wte.weight": Tensor([0.1, 0.2, 1, 0, 0, 1, 2, -1, -1, 3], (5, 2)),
+        "wpe.weight": Tensor([0, 0, 1, 0, 0, 1, 0.5, 0.5], (4, 2)),
+        "h.0.ln_1.weight": Tensor([1, 1], (2,)),
+        "h.0.ln_1.bias": Tensor([0, 0], (2,)),
+        "h.0.attn.c_attn.weight": Tensor(
+            [1, 0, 1, 0, 1, 2,
+             0, 1, 0, 1, 3, 4], (2, 6)
+            ),
+        "h.0.attn.c_attn.bias": Tensor([0] * 6, (6,)),
+        "h.0.attn.c_proj.weight": Tensor([1, 0, 0, 1], (2, 2)),
+        "h.0.attn.c_proj.bias": Tensor([0.5, -0.5], (2,)),
+        "h.0.ln_2.weight": Tensor([2, 0.5], (2,)),
+        "h.0.ln_2.bias": Tensor([0, 1], (2,)),
+        "h.0.mlp.c_fc.weight": Tensor(
+            [1, 0, 1, -1, 0.5, 0, 2, 1,
+             0, 1, 1, 1, 0, -1, 0, 1], (2, 8)
+            ),
+        "h.0.mlp.c_fc.bias": Tensor([0] * 8, (8,)),
+        "h.0.mlp.c_proj.weight": Tensor(
+            [1, 0, 0, 1, 1, 0, 0, 1,
+             1, 0, 0, 1, 1, 0, 0, 1], (8, 2)
+            ),
+        "h.0.mlp.c_proj.bias": Tensor([0.1, -0.1], (2,)),
+        "ln_f.weight": Tensor([1, 2], (2,)),
+        "ln_f.bias": Tensor([0, 0.5], (2,)),
     }
-    out = embedding([3, 0, 3], weights)
-    print(out.shape)
-    print([round(a, 4) for a in out.data])
-    # (3, 2)
-    # [2, -1, 10.1, 0.2, 2, 9]
+    logits = gpt2_forward([1, 4, 2], weights, n_layer=1, n_head=2)
+    print(logits.shape)
+    print([round(a, 4) for a in logits.data])
+    # (3, 5)
+    # [-0.2, 1.0, -1.5, 3.5, -5.5, 0.4, -1.0, 2.5, -4.5, 8.5, 0.4, -1.0, 2.5, -4.5, 8.5]
