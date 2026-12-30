@@ -114,7 +114,7 @@ def softmax(x: Tensor) -> Tensor:
     return out
 
 
-def causal_mask(T: Tensor) -> Tensor:
+def causal_mask(T: Tensor, enable: bool = True) -> Tensor:
     """
     讓模型看不到未來的Token
 
@@ -123,21 +123,27 @@ def causal_mask(T: Tensor) -> Tensor:
 
     i == 列
     j == 欄位
+
+
+    如果在enable kv-cache的時候，不需要causal_mask
     """
-    out = Tensor([0] * numel(T.shape), T.shape)
-    out.stride = T.stride
+    if enable:
+        out = Tensor([0] * numel(T.shape), T.shape)
+        out.stride = T.stride
 
-    for i in range(T.shape[0]):
-        for j in range(T.shape[1]):
-            if j <= i:
-                out[i, j] = 0
-            else:
-                out[i, j] = -math.inf
+        for i in range(T.shape[0]):
+            for j in range(T.shape[1]):
+                if j <= i:
+                    out[i, j] = 0
+                else:
+                    out[i, j] = -math.inf
 
-    return out
+        return out
+    else:
+        return Tensor([0] * numel(T.shape), T.shape)
 
 
-def attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+def attention(q: Tensor, k: Tensor, v: Tensor, enable_casual_mask: bool = True) -> Tensor:
     """
     self-attention
     shape = (Token 數, hidden size)
@@ -149,7 +155,7 @@ def attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
 
     f = lambda n: n / math.sqrt(d)
     QKT = q.matmul(k.transpose(0, 1))  # Q dot K
-    M = causal_mask(QKT)
+    M = causal_mask(QKT, enable_casual_mask)
     attention_matrix = softmax(
         apply(QKT, f) + M
     )
@@ -173,7 +179,22 @@ def get_head(t: Tensor, h: int, head_dim: int):
     return out
 
 
-def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int) -> Tensor:
+def get_row(t: Tensor, r: int, hidden_len: int):
+    """
+    拿tensor的其中一列
+    """
+    new_shape = (1, hidden_len)
+    offset = t.stride[0] * r + t.offset
+
+    out = Tensor([0] * numel(new_shape), new_shape)
+    out.data = t.data
+    out.offset = offset
+    out.stride = t.stride  # out Tensor 資料排放順序必須和原本的t一樣
+
+    return out
+
+
+def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int, enable_casual_mask: bool = True) -> Tensor:
     """
     q, k, v: shape (seq_len, hidden_size)
     回傳:    shape (seq_len, hidden_size)
@@ -192,7 +213,7 @@ def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int) -> Tensor
         head_q = get_head(q, i, head_dim)
         head_k = get_head(k, i, head_dim)
         head_v = get_head(v, i, head_dim)
-        head_out = attention(head_q, head_k, head_v)
+        head_out = attention(head_q, head_k, head_v, enable_casual_mask)
         list_head_out.append(head_out)
 
     for i in range(q.shape[0]):  # 第幾個 token
@@ -232,7 +253,7 @@ def split_qkv(qkv: Tensor, hidden_size: int) -> tuple[Tensor, Tensor, Tensor]:
     return get_head(qkv, 0, hidden_size), get_head(qkv, 1, hidden_size), get_head(qkv, 2, hidden_size)
 
 
-def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int) -> Tensor:
+def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, cache_k=None, cache_v=None) -> Tensor:
     """
         attn shape = (Token數, hidden_size)
         c_proj shape = (hidden_size, hidden_size)
@@ -242,9 +263,52 @@ def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int) 
         但我需要知道每個head 對 token 影響有多少，所以 attn @ c_proj 得出 [a*t0h0 + b*t0h1 + c*t0h2 + d*t0h3,
                                                                     e*t0h0 + f*t0h1 + g*t0h2 + h*t0h3....]
     """
-    QKV: Tensor = linear(x, weights, f"{prefix}.c_attn")  # qkv在同一包裡面
-    Q, K, V = split_qkv(QKV, x.shape[1])
-    attn = multi_head_attention(Q, K, V, n_head)
+    assert (cache_k is not None and cache_v is not None) or (cache_k is None and cache_v is None)  # 同時存在或同時不存在
+    kv_cache_needed: bool = cache_k is not None and cache_v is not None
+    prefilled: bool = cache_k is not None and cache_k.shape[0] != 0
+    if kv_cache_needed and prefilled:
+        layer: int = x.shape[0] - 1  # 現在在做第幾層？
+        hidden_len = x.shape[1]
+        current_x_layer_tensor: Tensor = get_row(x, layer, hidden_len)
+
+        attn_W: Tensor = weights[f"{prefix}.c_attn.weight"]
+        attn_b: Tensor = weights[f"{prefix}.c_attn.bias"]
+
+        # 希望attn_b 的shape有2維度，但又不想改原始資料
+        tmp_attn_b_shape: tuple = (1, attn_b.shape[0])
+        tmp_attn_b_stride: tuple = (attn_b.shape[0], 1)
+        tmp_attn_b: Tensor = Tensor([0] * numel(tmp_attn_b_shape), tmp_attn_b_shape)
+        tmp_attn_b.data = attn_b.data
+        tmp_attn_b.stride = tmp_attn_b_stride
+
+        wq, wk, wv = split_qkv(attn_W, x.shape[1])
+        bias_q, bias_k, bias_v = get_head(tmp_attn_b, 0, x.shape[1]), get_head(tmp_attn_b, 1, x.shape[1]), get_head(
+            tmp_attn_b, 2, x.shape[1]
+        )
+
+        # 我只需要一行Q
+        Q = current_x_layer_tensor.matmul(wq) + bias_q
+
+        # K = cache的k加上目前這一層的token @ wk
+        k_1_layer: Tensor = current_x_layer_tensor.matmul(wk) + bias_k
+        cache_k = concat(cache_k, k_1_layer)
+
+        # V = cache的v加上目前這一層的token @ wv
+        v_1_layer: Tensor = current_x_layer_tensor.matmul(wv) + bias_v
+        cache_v = concat(cache_v, v_1_layer)
+
+        attn = multi_head_attention(Q, cache_k, cache_v, n_head, enable_casual_mask=False)
+    else:
+        QKV: Tensor = linear(x, weights, f"{prefix}.c_attn")  # qkv在同一包裡面
+        Q, K, V = split_qkv(QKV, x.shape[1])
+        if kv_cache_needed and not prefilled:
+            for i in range(K.shape[0]):
+                k_row = get_row(K, i, K.shape[1])
+                concat(cache_k, k_row)
+                v_row = get_row(V, i, V.shape[1])
+                concat(cache_v, v_row)
+
+        attn = multi_head_attention(Q, K, V, n_head)
 
     return linear(attn, weights, f"{prefix}.c_proj")
 
@@ -254,9 +318,11 @@ def mlp_block(x: Tensor, weights: dict[str, Tensor], prefix: str) -> Tensor:
     return linear(a, weights, f"{prefix}.c_proj")
 
 
-def transformer_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int) -> Tensor:
+def transformer_block(
+        x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, cache_k=None, cache_v=None
+) -> Tensor:
     ln1_layernorm = layernorm(x, weights, f"{prefix}.ln_1")
-    ln1_attn = attn_block(ln1_layernorm, weights, f"{prefix}.attn", n_head)
+    ln1_attn = attn_block(ln1_layernorm, weights, f"{prefix}.attn", n_head, cache_k=cache_k, cache_v=cache_v)
 
     ln2_layernorm = layernorm(x + ln1_attn, weights, f"{prefix}.ln_2")
     ln2_mlp = mlp_block(ln2_layernorm, weights, f"{prefix}.mlp")
@@ -264,7 +330,7 @@ def transformer_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head
     return x + ln1_attn + ln2_mlp
 
 
-def embedding(tokens: list[int], weights: dict[str, Tensor]) -> Tensor:
+def embedding(tokens: list[int | tuple], weights: dict[str, Tensor]) -> Tensor:
     """
     tokens = list of token
     weights["wte.weight"]：shape (vocab_size(字典裡共有幾個vocab), hidden_size)，第 i 列 = token i 的向量。token_id -> token
@@ -275,6 +341,7 @@ def embedding(tokens: list[int], weights: dict[str, Tensor]) -> Tensor:
 
     輸出 shape = (token數, hidden_size)
     """
+
     hidden_len: int = weights["wte.weight"].shape[1]
 
     out_shape: tuple = (len(tokens), hidden_len)
@@ -282,15 +349,28 @@ def embedding(tokens: list[int], weights: dict[str, Tensor]) -> Tensor:
 
     raw_tensor: Tensor = weights["wte.weight"]
     wpe_tensor: Tensor = weights["wpe.weight"]
-    for tok_idx, token_id in enumerate(tokens):
-        # 找第 tok_idx 行 的raw_token
-        for i in range(hidden_len):
-            out[tok_idx, i] = raw_tensor[token_id, i] + wpe_tensor[tok_idx, i]
 
-    return out
+    enable_kv_cache: bool = type(tokens[0]) == tuple
+    if enable_kv_cache:
+        for idx, (tok_id, token_id) in enumerate(tokens):
+            # 找第 tok_id 行 的raw_token
+            for i in range(hidden_len):
+                out[idx, i] = raw_tensor[token_id, i] + wpe_tensor[tok_id, i]
+
+        return out
+    else:
+
+        for tok_id, token_id in enumerate(tokens):
+            # 找第 tok_id 行 的raw_token
+            for i in range(hidden_len):
+                out[tok_id, i] = raw_tensor[token_id, i] + wpe_tensor[tok_id, i]
+
+        return out
 
 
-def gpt2_forward(tokens: list[int], weights: dict[str, Tensor], n_layer: int, n_head: int) -> Tensor:
+def gpt2_forward(
+        tokens: list[int | tuple], weights: dict[str, Tensor], n_layer: int, n_head: int, caches: list[dict[str, Tensor]] = None
+) -> Tensor:
     """
     給一串token，給出一個table，表示下一個token最高機率是哪一個
     透過內積weights，分數高的代表下一個字是這個字的機會更高
@@ -299,7 +379,12 @@ def gpt2_forward(tokens: list[int], weights: dict[str, Tensor], n_layer: int, n_
     embedding_tensor: Tensor = embedding(tokens, weights)
 
     for layer in range(n_layer):
-        embedding_tensor = transformer_block(embedding_tensor, weights, f"h.{layer}", n_head)
+        cache_k: Tensor = caches[layer].get("k") if caches else None
+        cache_v: Tensor = caches[layer].get("v") if caches else None
+
+        embedding_tensor = transformer_block(
+            embedding_tensor, weights, f"h.{layer}", n_head, cache_k=cache_k, cache_v=cache_v
+        )
 
     embedding_tensor = layernorm(embedding_tensor, weights, "ln_f")
 
@@ -353,7 +438,7 @@ def generate(
     new_tokens: list[int] = deepcopy(tokens)
     for i in range(max_new_tokens):
         last_token_index = len(new_tokens) - 1
-        dot_table: Tensor = gpt2_forward(new_tokens, weights, n_layer, n_head) # shape = (seq_len, vocab_size)
+        dot_table: Tensor = gpt2_forward(new_tokens, weights, n_layer, n_head)  # shape = (seq_len, vocab_size)
         max_dot_point = -math.inf
         max_dot_point_index = None
         for j in range(dot_table.shape[1]):
@@ -366,11 +451,62 @@ def generate(
     return new_tokens
 
 
+def generate_cached(
+        tokens: list[int], weights: dict[str, Tensor],
+        n_layer: int, n_head: int, max_new_tokens: int
+) -> list[int]:
+    new_tokens: list[tuple] = []
+    for idx, t in enumerate(tokens):
+        new_tokens.append((idx, t))
+    decode_idx: int = len(new_tokens) # prefill完後，下一個被generate的token的index
+
+    # cache init
+    hidden_len: int = weights["wte.weight"].shape[1]
+    # 會跑n_layer次 transformer_block，每一層都要準備一個cache
+    caches: list[dict[str, Tensor]] = []
+    for layer in range(n_layer):
+        caches.append(
+            {
+                "k": Tensor([], (0, hidden_len)),
+                "v": Tensor([], (0, hidden_len)),
+            }
+        )
+
+    for i in range(max_new_tokens):
+        dot_table: Tensor = gpt2_forward(
+            new_tokens[caches[0].get("v").shape[0]:], weights, n_layer, n_head, caches=caches
+        )  # shape = (seq_len, vocab_size)
+        max_dot_point = -math.inf
+        max_dot_point_index = None
+        for j in range(dot_table.shape[1]):
+            if dot_table[dot_table.shape[0]-1, j] > max_dot_point:
+                max_dot_point = dot_table[dot_table.shape[0]-1, j]
+                max_dot_point_index = j
+
+        new_tokens.append((decode_idx,max_dot_point_index))
+        decode_idx += 1
+
+    return [element[1] for element in new_tokens]
+
+
+def concat(cache: Tensor, x: Tensor) -> Tensor:
+    x_data: list = []  # 不等於 x.data，因為x是get_row切出來的view
+    for i in range(x.shape[1]):
+        x_data.append(x[0, i])
+    cache.data.extend(x_data)
+
+    new_cache_shape = list(cache.shape)
+    new_cache_shape[0] = cache.shape[0] + 1
+    cache.shape = new_cache_shape
+
+    return cache
+
 
 if __name__ == "__main__":
     from toy_weights import make_toy_weights
 
     w = make_toy_weights()
-    out = generate([1, 3], w, n_layer=2, n_head=2, max_new_tokens=5)
-    print(out)
+    print(generate_cached([1, 3], w, n_layer=2, n_head=2, max_new_tokens=5))
     # [1, 3, 5, 1, 4, 1, 1]
+    print(generate_cached([0, 2, 4], w, n_layer=2, n_head=2, max_new_tokens=4))
+    # [0, 2, 4, 2, 4, 1, 1]

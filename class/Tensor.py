@@ -57,9 +57,10 @@ class Tensor:
         self.data[flat_idx + self.offset] = value
 
     def __add__(self, other):
-        for i in range(min(len(self.shape), len(other.shape))):
+        min_dims = min(len(self.shape), len(other.shape))
 
-            if self.shape[-1 - i] != other.shape[-1 - i]:
+        for i in range(min_dims):
+            if self.shape[-1 - i] != other.shape[-1 - i] and (self.shape[-1 - i] != 1 or other.shape[-1 - i] != 1):
                 raise ValueError()
 
         # [ [a,b,c], [a,b,c] ] 加上 [d, e, f]， 兩個shape 不一樣，但我可以透過把 [d, e, f] 乘以 2，以滿足兩邊的shape相同
@@ -75,6 +76,7 @@ class Tensor:
         tmp = Tensor(self.data, self.shape)
         tmp.data = other.data
         tmp.stride = virtual_stride
+        tmp.offset = other.offset
 
         for coord in all_indices(self.shape):
             out[coord] = self[coord] + tmp[coord]
@@ -124,11 +126,9 @@ class Tensor:
         new_shape[dim0] = new_shape[dim1]
         new_shape[dim1] = tmp
 
-
         # 不要直接assign data，因為self.data數目可能和 new_shape不一樣
         out = Tensor([0] * numel(tuple(new_shape)), tuple(new_shape))
         out.data = self.data
-
 
         out.stride = self.stride
         new_stride = list(self.stride)
@@ -167,7 +167,10 @@ class Tensor:
         # 回傳新的 Tensor，shape (m, n)
         # k 對不上要 raise ValueError
         if self.shape[1] != other.shape[0]:
-            raise ValueError("shape 對應不上，無法運算")
+            raise ValueError(
+                "shape 對應不上，無法運算"
+                f"{self.shape} @ {other.shape}"
+                )
 
         new_shape = (self.shape[0], other.shape[1])
         out: Tensor = Tensor(
