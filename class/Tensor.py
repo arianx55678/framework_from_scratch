@@ -101,6 +101,7 @@ class Tensor:
         tmp = Tensor(self.data, self.shape)
         tmp.data = other.data
         tmp.stride = virtual_stride
+        tmp.offset = other.offset
 
         for coord in all_indices(self.shape):
             out[coord] = self[coord] * tmp[coord]
