@@ -244,3 +244,7 @@ cython_debug/
 
 # macOS
 .DS_Store
+
+# Project-specific
+# Whole IDE folder: personal editor state, not part of the code
+.idea/
