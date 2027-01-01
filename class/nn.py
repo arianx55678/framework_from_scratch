@@ -114,36 +114,40 @@ def softmax(x: Tensor) -> Tensor:
     return out
 
 
-def causal_mask(T: Tensor, enable: bool = True) -> Tensor:
+def causal_mask(T: Tensor, enable: bool = True, seq_start: list[int] = None) -> Tensor:
     """
     讓模型看不到未來的Token
 
     回傳 shape (T, T) 的遮罩：
     j <= i 的位置是 0，j > i 的位置是 -inf
 
-    i == 列
-    j == 欄位
+    i == 列 (誰在看)
+    j == 欄位 (誰在被看)
 
 
     如果在enable kv-cache的時候，不需要causal_mask
+
+    seq_start:
+    當batch_generate時，會有多個prompt進入此function，prompt不能讀前個prompt的資料
+    所以用list of seq_start來界定每個prompt從哪裡開始。
+    當i=1 時，start_len 為1，所以看不到prompt1以前的東西，所以mask j<1 的都為-inf
     """
-    if enable:
-        out = Tensor([0] * numel(T.shape), T.shape)
-        out.stride = T.stride
+    if not enable: return Tensor([0] * numel(T.shape), T.shape)
 
-        for i in range(T.shape[0]):
-            for j in range(T.shape[1]):
-                if j <= i:
-                    out[i, j] = 0
-                else:
-                    out[i, j] = -math.inf
+    out = Tensor([0] * numel(T.shape), T.shape)
+    out.stride = T.stride
+    if seq_start is None: seq_start = [0] * numel(T.shape)
+    for i in range(T.shape[0]):
+        for j in range(T.shape[1]):
+            if i >= j >= seq_start[i]:
+                out[i, j] = 0
+            else:
+                out[i, j] = -math.inf
 
-        return out
-    else:
-        return Tensor([0] * numel(T.shape), T.shape)
+    return out
 
 
-def attention(q: Tensor, k: Tensor, v: Tensor, enable_casual_mask: bool = True) -> Tensor:
+def attention(q: Tensor, k: Tensor, v: Tensor, enable_causal_mask: bool = True, seq_start: list[int] = None) -> Tensor:
     """
     self-attention
     shape = (Token 數, hidden size)
@@ -155,7 +159,7 @@ def attention(q: Tensor, k: Tensor, v: Tensor, enable_casual_mask: bool = True) 
 
     f = lambda n: n / math.sqrt(d)
     QKT = q.matmul(k.transpose(0, 1))  # Q dot K
-    M = causal_mask(QKT, enable_casual_mask)
+    M = causal_mask(QKT, enable_causal_mask, seq_start)
     attention_matrix = softmax(
         apply(QKT, f) + M
     )
@@ -194,7 +198,9 @@ def get_row(t: Tensor, r: int, hidden_len: int):
     return out
 
 
-def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int, enable_casual_mask: bool = True) -> Tensor:
+def multi_head_attention(
+        q: Tensor, k: Tensor, v: Tensor, n_head: int, enable_causal_mask: bool = True, seq_start: list[int] = None
+) -> Tensor:
     """
     q, k, v: shape (seq_len, hidden_size)
     回傳:    shape (seq_len, hidden_size)
@@ -213,7 +219,7 @@ def multi_head_attention(q: Tensor, k: Tensor, v: Tensor, n_head: int, enable_ca
         head_q = get_head(q, i, head_dim)
         head_k = get_head(k, i, head_dim)
         head_v = get_head(v, i, head_dim)
-        head_out = attention(head_q, head_k, head_v, enable_casual_mask)
+        head_out = attention(head_q, head_k, head_v, enable_causal_mask, seq_start)
         list_head_out.append(head_out)
 
     for i in range(q.shape[0]):  # 第幾個 token
@@ -253,7 +259,10 @@ def split_qkv(qkv: Tensor, hidden_size: int) -> tuple[Tensor, Tensor, Tensor]:
     return get_head(qkv, 0, hidden_size), get_head(qkv, 1, hidden_size), get_head(qkv, 2, hidden_size)
 
 
-def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, cache_k=None, cache_v=None) -> Tensor:
+def attn_block(
+        x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, cache_k=None, cache_v=None,
+        seq_start: list[int] = None
+) -> Tensor:
     """
         attn shape = (Token數, hidden_size)
         c_proj shape = (hidden_size, hidden_size)
@@ -297,7 +306,7 @@ def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, 
         v_1_layer: Tensor = current_x_layer_tensor.matmul(wv) + bias_v
         cache_v = concat(cache_v, v_1_layer)
 
-        attn = multi_head_attention(Q, cache_k, cache_v, n_head, enable_casual_mask=False)
+        attn = multi_head_attention(Q, cache_k, cache_v, n_head, enable_causal_mask=False)
     else:
         QKV: Tensor = linear(x, weights, f"{prefix}.c_attn")  # qkv在同一包裡面
         Q, K, V = split_qkv(QKV, x.shape[1])
@@ -308,7 +317,7 @@ def attn_block(x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, 
                 v_row = get_row(V, i, V.shape[1])
                 concat(cache_v, v_row)
 
-        attn = multi_head_attention(Q, K, V, n_head)
+        attn = multi_head_attention(Q, K, V, n_head, seq_start=seq_start)
 
     return linear(attn, weights, f"{prefix}.c_proj")
 
@@ -319,10 +328,14 @@ def mlp_block(x: Tensor, weights: dict[str, Tensor], prefix: str) -> Tensor:
 
 
 def transformer_block(
-        x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, cache_k=None, cache_v=None
+        x: Tensor, weights: dict[str, Tensor], prefix: str, n_head: int, cache_k=None, cache_v=None,
+        seq_start: list[int] = None
 ) -> Tensor:
     ln1_layernorm = layernorm(x, weights, f"{prefix}.ln_1")
-    ln1_attn = attn_block(ln1_layernorm, weights, f"{prefix}.attn", n_head, cache_k=cache_k, cache_v=cache_v)
+    ln1_attn = attn_block(
+        ln1_layernorm, weights, f"{prefix}.attn", n_head, cache_k=cache_k, cache_v=cache_v,
+        seq_start=seq_start
+    )
 
     ln2_layernorm = layernorm(x + ln1_attn, weights, f"{prefix}.ln_2")
     ln2_mlp = mlp_block(ln2_layernorm, weights, f"{prefix}.mlp")
@@ -350,27 +363,30 @@ def embedding(tokens: list[int | tuple], weights: dict[str, Tensor]) -> Tensor:
     raw_tensor: Tensor = weights["wte.weight"]
     wpe_tensor: Tensor = weights["wpe.weight"]
 
-    enable_kv_cache: bool = type(tokens[0]) == tuple
-    if enable_kv_cache:
+    need_handle_tuple: bool = type(tokens[0]) == tuple
+
+    if need_handle_tuple:
         for idx, (tok_position, token_id) in enumerate(tokens):
+            # idx代表正在處理哪個token
+            # tok_position 代表token在prompt的第幾位
+
             # 找第 tok_id 行 的raw_token
             for i in range(hidden_len):
                 out[idx, i] = raw_tensor[token_id, i] + wpe_tensor[tok_position, i]
 
-        return out
     else:
-
         for tok_position, token_id in enumerate(tokens):
             # 找第 tok_id 行 的raw_token
             for i in range(hidden_len):
                 out[tok_position, i] = raw_tensor[token_id, i] + wpe_tensor[tok_position, i]
 
-        return out
+    return out
 
 
 def gpt2_forward(
         tokens: list[int | tuple], weights: dict[str, Tensor], n_layer: int, n_head: int,
-        caches: list[dict[str, Tensor]] = None
+        caches: list[dict[str, Tensor]] = None,
+        seq_start: list[int] = None,
 ) -> Tensor:
     """
     給一串token，給出一個table，表示下一個token最高機率是哪一個
@@ -384,7 +400,8 @@ def gpt2_forward(
         cache_v: Tensor = caches[layer].get("v") if caches else None
 
         embedding_tensor = transformer_block(
-            embedding_tensor, weights, f"h.{layer}", n_head, cache_k=cache_k, cache_v=cache_v
+            embedding_tensor, weights, f"h.{layer}", n_head, cache_k=cache_k, cache_v=cache_v,
+            seq_start=seq_start
         )
 
     embedding_tensor = layernorm(embedding_tensor, weights, "ln_f")
@@ -507,13 +524,44 @@ def generate_batch(
         prompts: list[list[int]], weights: dict[str, Tensor],
         n_layer: int, n_head: int, max_new_tokens: int
 ) -> list[list[int]]:
-    prompts_len: list[int] = [len(prompt) + max_new_tokens for prompt in prompts]  # 每個prompt分別多長
-    input: list[tuple] = []
-    for idx, prompt in enumerate(prompts):
-        for element in prompt:
-            input.append((idx, element))
+    # prompts_len: list[int] = [len(prompt) + max_new_tokens for prompt in prompts]  # 每個prompt分別多長
 
-    gpt2_forward(input, weights, n_layer, n_head)
+    tmp_prompts: list[list[int]] = deepcopy(prompts) # 不想動到原本prompts
+    for i in range(max_new_tokens):
+        # seq_starts[i] = 第 i 列所屬 prompt 從第幾列開始，長度 = 總 token 數
+        # 例：prompt 長度 [2, 3, 1] -> seq_starts = [0, 0, 2, 2, 2, 5]
+        seq_starts: list[int] = []
+        start: int = 0
+        for prompt in tmp_prompts:
+            seq_starts.extend([start] * len(prompt))
+            start += len(prompt)
+
+        # 建立每個prompt 的 last index
+        last_token_index_of_prompt: list[int] = []
+        tmp = seq_starts[0]
+        for idx, ele in enumerate(seq_starts):
+            if ele != tmp:
+                last_token_index_of_prompt.append(idx - 1)
+                tmp = ele
+        last_token_index_of_prompt.append(len(seq_starts) - 1)
+
+        input: list[tuple] = []  # input = [(1, 7), (1, 4), (1, 5), (1, 2), (1, 3),]
+        for prompt_idx, prompt in enumerate(tmp_prompts):  # idx: 第幾個prompt
+            for token_index, token_id in enumerate(prompt):  # prompt: [1 ,2 ,5, 2, 5 ,6]
+                input.append((token_index, token_id))
+
+        dot_table: Tensor = gpt2_forward(input, weights, n_layer, n_head, seq_start=seq_starts)
+        for prompt_idx, last_idx_of_prompt in enumerate(last_token_index_of_prompt):
+            max_dot_point = -math.inf
+            max_dot_point_index = None
+            for j in range(dot_table.shape[1]):
+                if dot_table[last_idx_of_prompt, j] > max_dot_point:
+                    max_dot_point = dot_table[last_idx_of_prompt, j]
+                    max_dot_point_index = j
+
+            tmp_prompts[prompt_idx].append(max_dot_point_index)
+
+    return tmp_prompts
 
 
 if __name__ == "__main__":
