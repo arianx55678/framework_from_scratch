@@ -352,24 +352,25 @@ def embedding(tokens: list[int | tuple], weights: dict[str, Tensor]) -> Tensor:
 
     enable_kv_cache: bool = type(tokens[0]) == tuple
     if enable_kv_cache:
-        for idx, (tok_id, token_id) in enumerate(tokens):
+        for idx, (tok_position, token_id) in enumerate(tokens):
             # 找第 tok_id 行 的raw_token
             for i in range(hidden_len):
-                out[idx, i] = raw_tensor[token_id, i] + wpe_tensor[tok_id, i]
+                out[idx, i] = raw_tensor[token_id, i] + wpe_tensor[tok_position, i]
 
         return out
     else:
 
-        for tok_id, token_id in enumerate(tokens):
+        for tok_position, token_id in enumerate(tokens):
             # 找第 tok_id 行 的raw_token
             for i in range(hidden_len):
-                out[tok_id, i] = raw_tensor[token_id, i] + wpe_tensor[tok_id, i]
+                out[tok_position, i] = raw_tensor[token_id, i] + wpe_tensor[tok_position, i]
 
         return out
 
 
 def gpt2_forward(
-        tokens: list[int | tuple], weights: dict[str, Tensor], n_layer: int, n_head: int, caches: list[dict[str, Tensor]] = None
+        tokens: list[int | tuple], weights: dict[str, Tensor], n_layer: int, n_head: int,
+        caches: list[dict[str, Tensor]] = None
 ) -> Tensor:
     """
     給一串token，給出一個table，表示下一個token最高機率是哪一個
@@ -458,7 +459,7 @@ def generate_cached(
     new_tokens: list[tuple] = []
     for idx, t in enumerate(tokens):
         new_tokens.append((idx, t))
-    decode_idx: int = len(new_tokens) # prefill完後，下一個被generate的token的index
+    decode_idx: int = len(new_tokens)  # prefill完後，下一個被generate的token的index
 
     # cache init
     hidden_len: int = weights["wte.weight"].shape[1]
@@ -479,11 +480,11 @@ def generate_cached(
         max_dot_point = -math.inf
         max_dot_point_index = None
         for j in range(dot_table.shape[1]):
-            if dot_table[dot_table.shape[0]-1, j] > max_dot_point:
-                max_dot_point = dot_table[dot_table.shape[0]-1, j]
+            if dot_table[dot_table.shape[0] - 1, j] > max_dot_point:
+                max_dot_point = dot_table[dot_table.shape[0] - 1, j]
                 max_dot_point_index = j
 
-        new_tokens.append((decode_idx,max_dot_point_index))
+        new_tokens.append((decode_idx, max_dot_point_index))
         decode_idx += 1
 
     return [element[1] for element in new_tokens]
@@ -500,6 +501,19 @@ def concat(cache: Tensor, x: Tensor) -> Tensor:
     cache.shape = new_cache_shape
 
     return cache
+
+
+def generate_batch(
+        prompts: list[list[int]], weights: dict[str, Tensor],
+        n_layer: int, n_head: int, max_new_tokens: int
+) -> list[list[int]]:
+    prompts_len: list[int] = [len(prompt) + max_new_tokens for prompt in prompts]  # 每個prompt分別多長
+    input: list[tuple] = []
+    for idx, prompt in enumerate(prompts):
+        for element in prompt:
+            input.append((idx, element))
+
+    gpt2_forward(input, weights, n_layer, n_head)
 
 
 if __name__ == "__main__":
